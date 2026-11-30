@@ -20,6 +20,26 @@ forgetting; the replay buffer keeps the old decision boundary alive.
 
 Run flow with
     OPM_CPR_ABORT_MODEL=abort.model OPM_CPR_ABORT_THRESHOLD=0.95 flow ...
+
+Residual source and input layout
+--------------------------------
+By default the five residual features come from the right-hand-side 2-norm
+(CSV column nl_residual_norm), which sums overlap rows and so depends on the
+number of ranks.  --residual cnv computes the same five features from flow's
+CNV ratio instead (largest CNV over its strict tolerance; CSV column
+cnv_ratio, see add_convergence_columns.py for old CSVs), which is global.
+--layout i,j,... trains on a subset of the 14 features (indices into FEATURES,
+in model input order), e.g. 0,1,2,3,4,5,6,7,8,10,11,12,13 without the absolute
+residual level.  Every model gets a text file <out>.meta next to it, which flow
+reads at load time:
+    residual l2|cnv
+    layout i0 i1 ...
+A model without .meta is read as "residual l2" with all 14 features in order,
+as before.  The anchor and replay files of continual learning (--save-anchor,
+--save-replay) record the residual source and layout too (keys abort_residual,
+abort_layout; the continual.py loaders ignore them), and --anchor /
+--replay-buffer refuse a file made for other inputs.  A file without the keys
+was written before they existed and holds the default inputs (l2, all 14).
 """
 import argparse
 import math
@@ -30,8 +50,9 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from abort_feasibility import (CPR_FEATURES, RES_FEATURES, SOLVER_KNOWN, TinyMLP,  # noqa: E402
-                               dataset, evaluate)
+from abort_feasibility import (CPR_FEATURES, RES_COLUMNS, RES_FEATURES,  # noqa: E402
+                               SOLVER_KNOWN, TinyMLP, dataset, evaluate,
+                               flow_may_abort)
 from train_cpr_policy import export_binary_fallback  # noqa: E402
 from continual import (compute_fisher_diagonal, ewc_penalty_grads,  # noqa: E402
                        save_anchor, load_anchor, merge_fisher,
@@ -94,6 +115,56 @@ def export(model, path):
     export_binary_fallback(net, path)
 
 
+def parse_layout(text):
+    """--layout i,j,...: indices into FEATURES, in model input order."""
+    if not text:
+        return list(range(len(FEATURES)))
+    layout = [int(t) for t in text.split(",") if t.strip()]
+    if not layout or any(i < 0 or i >= len(FEATURES) for i in layout) or len(set(layout)) != len(layout):
+        sys.exit(f"--layout {text}: need distinct indices in 0..{len(FEATURES) - 1}")
+    return layout
+
+
+def write_meta(model_path, residual, layout):
+    """<model>.meta, read by NeuralAbortPolicy at load time: the residual source
+    and the input layout.  Written for every model, so that a stale file from an
+    earlier model of the same name cannot be picked up."""
+    with open(str(model_path) + ".meta", "w") as fh:
+        fh.write("# neural abort policy metadata (train_abort_policy.py)\n")
+        fh.write("# inputs: " + " ".join(FEATURES[i] for i in layout) + "\n")
+        fh.write(f"residual {residual}\n")
+        fh.write("layout " + " ".join(str(i) for i in layout) + "\n")
+
+
+def tag_npz(path, residual, layout):
+    """Record the residual source and input layout in an anchor or replay file
+    written by continual.py (np.savez appends .npz to a name without it), so
+    that it cannot later be mixed into a model with other inputs."""
+    real = str(path) if str(path).endswith(".npz") else str(path) + ".npz"
+    with np.load(real, allow_pickle=True) as d:
+        data = {k: d[k] for k in d.files}
+    data["abort_residual"] = np.array(residual)
+    data["abort_layout"] = np.array(layout, dtype=np.int64)
+    np.savez(real, **data)
+
+
+def check_npz(path, residual, layout, what):
+    """Exit unless the anchor or replay file at path was made for the same
+    residual source and layout.  A file without the keys of tag_npz() predates
+    them and holds the only inputs there were then: l2, all 14 features."""
+    with np.load(path, allow_pickle=True) as d:
+        known = "abort_residual" in d.files and "abort_layout" in d.files
+        res = str(d["abort_residual"]) if known else "l2"
+        lay = [int(i) for i in d["abort_layout"]] if known else list(range(len(FEATURES)))
+    if res != residual or lay != list(layout):
+        sys.exit(f"{what} {path}: made for residual {res}, layout {' '.join(map(str, lay))}"
+                 + ("" if known else " (no record in the file: written before records existed)")
+                 + f", but this model has residual {residual}, layout "
+                 + " ".join(map(str, layout)) + "; use one made with the same --residual and --layout")
+    print(f"  {what} {path}: residual {res}, layout {' '.join(map(str, lay))}"
+          + ("" if known else " (no record in the file: written before records existed)"))
+
+
 def _model_params(model):
     """Extract named parameters from a TinyMLP for Fisher/anchor use."""
     return {"W0": model.P[0], "b0": model.P[1],
@@ -125,6 +196,20 @@ def main():
     ap.add_argument("--hidden", type=int, default=16)
     ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--residual", choices=sorted(RES_COLUMNS), default="l2",
+                    help="source of the five residual features: l2 = right-hand-side "
+                         "2-norm (default, as before; rank-dependent), cnv = flow's CNV "
+                         "ratio (CSV column cnv_ratio)")
+    ap.add_argument("--layout", default=None,
+                    help="comma-separated indices into the 14 features, in model input "
+                         "order (default: all 14)")
+    ap.add_argument("--csv-dir", action="append", default=None,
+                    help="directory with augmented sweep CSVs (add_convergence_columns.py "
+                         "output: <dir>/<sweep name>/<csv name>), searched before the "
+                         "CSV next to each run; repeatable")
+    ap.add_argument("--flow-guards", action="store_true",
+                    help="also print the test accounting with flow's guards (no abort at "
+                         "Newton iteration 0 or after three chops in a row)")
 
     # ── Continual learning ──
     cl = ap.add_argument_group("continual learning")
@@ -146,15 +231,20 @@ def main():
                     help="EMA decay for merging Fisher diagonals (default 0.9)")
     args = ap.parse_args()
 
-    train_runs = dataset(args.train, "solver")
+    layout = parse_layout(args.layout)
+    train_runs = dataset(args.train, "solver", args.residual, args.csv_dir)
     X = np.vstack([r["X"] for r in train_runs])
     y = np.concatenate([r["y"] for r in train_runs])
     assert X.shape[1] == len(FEATURES), (X.shape, len(FEATURES))
+    X = X[:, layout]
     print(f"train: {len(train_runs)} runs, {len(y)} decision points, "
           f"{100 * y.mean():.1f}% in attempts that get chopped")
+    print(f"  residual features from {RES_COLUMNS[args.residual]} ({args.residual}); "
+          f"{len(layout)} inputs: {' '.join(FEATURES[i] for i in layout)}")
 
     # ── Replay: mix old exemplars into training data ──
     if args.replay_buffer:
+        check_npz(args.replay_buffer, args.residual, layout, "replay buffer")
         replay_f, replay_l, _ = load_replay_buffer(args.replay_buffer)
         n_replay = min(int(len(y) * args.replay_frac), len(replay_f))
         rng_r = np.random.default_rng(args.seed)
@@ -168,6 +258,7 @@ def main():
     # ── EWC anchor ──
     ewc_anchor, ewc_fisher = None, None
     if args.anchor:
+        check_npz(args.anchor, args.residual, layout, "anchor")
         ewc_anchor, ewc_fisher, anchor_decks = load_anchor(args.anchor)
         print(f"  EWC anchor: {args.anchor} (λ={args.ewc_lambda}"
               + (f", decks={anchor_decks}" if anchor_decks else "")
@@ -183,6 +274,9 @@ def main():
         model = TinyMLP().fit(X, y, hidden=args.hidden, epochs=args.epochs,
                               seed=args.seed)
     export(model, args.out)
+    write_meta(args.out, args.residual, layout)
+    print(f"Metadata → {args.out}.meta (residual {args.residual}, layout "
+          f"{' '.join(str(i) for i in layout)})")
 
     # Check that the exported (folded) network reproduces the trained one.
     W0, b0 = model.P[0] / model.sd[:, None], model.P[1] - (model.mu / model.sd) @ model.P[0]
@@ -204,7 +298,9 @@ def main():
         sources = [str(Path(p).stem) for p in args.train]
         save_anchor(_model_params(model), merged, args.save_anchor,
                     decks=sources)
-        print(f"  Anchor + Fisher → {args.save_anchor}")
+        tag_npz(args.save_anchor, args.residual, layout)
+        print(f"  Anchor + Fisher → {args.save_anchor} (residual {args.residual}, layout "
+              f"{' '.join(str(i) for i in layout)})")
 
     # ── Save replay buffer ──
     if args.save_replay:
@@ -214,18 +310,27 @@ def main():
         sel_f, sel_l, _ = select_exemplars(
             feats, labs, budget_per_deck=args.replay_budget, seed=args.seed)
         save_replay_buffer(sel_f, sel_l, args.save_replay)
-        print(f"  Replay buffer → {args.save_replay} ({len(sel_f)} exemplars)")
+        tag_npz(args.save_replay, args.residual, layout)
+        print(f"  Replay buffer → {args.save_replay} ({len(sel_f)} exemplars; residual "
+              f"{args.residual}, layout {' '.join(str(i) for i in layout)})")
 
-    for run in dataset(args.test, "solver") if args.test else []:
+    for run in dataset(args.test, "solver", args.residual, args.csv_dir) if args.test else []:
         total = sum(len(a["mb"]) for a in run["att"])
-        p = model.prob(run["X"])
+        if len(run["y"]) == 0:
+            print(f"\n=== {run['path']}: no decision points")
+            continue
+        p = model.prob(run["X"][:, layout])
         print(f"\n=== {run['path']}")
+        guards = [("", np.ones(len(p), bool))]
+        if args.flow_guards:
+            guards.append((" [flow guards]", flow_may_abort(run)))
         for th in (0.9, 0.95, 0.98):
-            s, c15, tp, fp = evaluate(run, p > th, 1.5)
-            _, c3, _, _ = evaluate(run, p > th, 3.0)
-            print(f"  threshold {th}: aborts {tp} doomed, {fp} good; net saving "
-                  f"{100 * (s - c15) / total:+.1f}% (redo x1.5), "
-                  f"{100 * (s - c3) / total:+.1f}% (redo x3) of linearisations")
+            for tag, allowed in guards:
+                s, c15, tp, fp = evaluate(run, (p > th) & allowed, 1.5)
+                _, c3, _, _ = evaluate(run, (p > th) & allowed, 3.0)
+                print(f"  threshold {th}{tag}: aborts {tp} doomed, {fp} good; net saving "
+                      f"{100 * (s - c15) / total:+.1f}% (redo x1.5), "
+                      f"{100 * (s - c3) / total:+.1f}% (redo x3) of linearisations")
 
 
 if __name__ == "__main__":

@@ -85,7 +85,8 @@ def slots(d, t, additive):
     return [d * len(TARGET) + t]
 
 
-def load_windows(paths, features=AMG_FEATURES, newton_block=150):
+def load_windows(paths, features=AMG_FEATURES, newton_block=150, sample_every=0, horizon=30,
+                 return_rebuild=False):
     """Reuse windows of the sweep runs in `paths`.  Returns
       X (n x len(features)), damping index, target index, log cost per solve,
       deck, group (deck, report step), sweep (the directory of the window's
@@ -94,30 +95,56 @@ def load_windows(paths, features=AMG_FEATURES, newton_block=150):
       counted over the smallest block of report steps centred on the window's
       in which the default run has at least newton_block solves (the whole
       run if it has fewer; 0 where the sweep has no default run of the deck).
-    Runs of different sweeps stay apart even if their files share names."""
+    Runs of different sweeps stay apart even if their files share names.
+
+    sample_every=k > 0 adds, inside each window, a sample at every k-th solve
+    after the rebuild: inputs of that solve, cost = one setup of the pair plus
+    the next `horizon` solves of the pair's run (per solve), i.e. what a setup
+    built there would cost.  A sweep run keeps one pair throughout, so that cost
+    is defined at any solve.  Samples with fewer than 10 solves left are
+    dropped.  With return_rebuild=True a ninth array marks the samples that
+    are rebuild windows (the only samples without sample_every)."""
     by_src = defaultdict(list)
     for path in paths:
         for _, src, row in iter_rows([path]):
             by_src[(str(Path(path).parent), src)].append(row)
-    X, di, ti, y, deck_of, grp, sweep_of = [], [], [], [], [], [], []
+    X, di, ti, y, deck_of, grp, sweep_of, is_rebuild = [], [], [], [], [], [], [], []
     solves = {}                                   # (sweep, deck, d, t) -> solves per report step
+
+    def add(row, d, t, cost, deck, sweep, rebuild):
+        X.append(normalise(row, extended=True)[features])
+        di.append(d)
+        ti.append(t)
+        y.append(math.log(max(cost, 1e-3)))
+        deck_of.append(deck)
+        grp.append((deck, int(row["episode"])))
+        sweep_of.append(sweep)
+        is_rebuild.append(rebuild)
+
     for (sweep, src), rows in by_src.items():
         m = TAG.search(src)
         deck = src[:m.start()]
         d, t = DAMPING.index(float(m[1])), TARGET.index(int(m[2]))
         solves[(sweep, deck, d, t)] = Counter(int(r["episode"]) for r in rows)
         ms = modelled_ms(rows)
+        if sample_every:
+            # split modelled_ms into setup and solve parts as modelled_ms builds it
+            rebuilt = np.array([r["setup_rebuilt"] == "1" for r in rows])
+            setup = np.array([float(r["setup_ms"]) for r in rows])
+            rebuild_ms = np.median(setup[rebuilt]) if rebuilt.any() else np.median(setup)
+            update_ms = np.median(setup[~rebuilt]) if (~rebuilt).any() else rebuild_ms
+            csum = np.concatenate([[0.0], np.cumsum(ms - np.where(rebuilt, rebuild_ms, update_ms))])
         start = None
         for i, r in enumerate(rows + [None]):
             if r is None or r["setup_rebuilt"] == "1":
                 if start is not None:
-                    X.append(normalise(rows[start])[features])
-                    di.append(d)
-                    ti.append(t)
-                    y.append(math.log(max(ms[start:i].mean(), 1e-3)))
-                    deck_of.append(deck)
-                    grp.append((deck, int(rows[start]["episode"])))
-                    sweep_of.append(sweep)
+                    add(rows[start], d, t, ms[start:i].mean(), deck, sweep, True)
+                    if sample_every:
+                        for s in range(start + sample_every, i, sample_every):
+                            n = min(horizon, len(rows) - s)
+                            if n >= 10:
+                                cost = (rebuild_ms + (n - 1) * update_ms + csum[s + n] - csum[s]) / n
+                                add(rows[s], d, t, cost, deck, sweep, False)
                 start = i
 
     blocks = {}
@@ -146,9 +173,10 @@ def load_windows(paths, features=AMG_FEATURES, newton_block=150):
         n = solves[(sweep, deck, d, t)]
         newton.append(math.log(max(sum(n.get(k, 0) for k in steps), 1)
                                / sum(solves[(sweep, deck, 0, 0)][k] for k in steps)))
-    return (np.asarray(X, np.float32), np.asarray(di), np.asarray(ti),
-            np.asarray(y, np.float32), np.asarray(deck_of), grp,
-            np.asarray(sweep_of), np.asarray(newton, np.float32))
+    out = (np.asarray(X, np.float32), np.asarray(di), np.asarray(ti),
+           np.asarray(y, np.float32), np.asarray(deck_of), grp,
+           np.asarray(sweep_of), np.asarray(newton, np.float32))
+    return out + (np.asarray(is_rebuild),) if return_rebuild else out
 
 
 def targets(y, di, ti, deck, grp, sweep, newton, relative, newton_cost):
@@ -282,6 +310,23 @@ def main():
     ap.add_argument("--newton-block", type=int, default=150,
                     help="solves of the default run that the block of report steps used "
                          "by --newton-cost must hold (default 150)")
+    ap.add_argument("--standardise", action="store_true",
+                    help="train on inputs standardised by their training mean and standard "
+                         "deviation and fold that into the first layer, so flow feeds the raw "
+                         "toArray() values; writes <out>.meta with the input layout, which flow "
+                         "reads instead of guessing the layout from the input count")
+    ap.add_argument("--guard-slots", type=lambda s: [int(i) for i in s.split(",")], default=None,
+                    help="toArray() slots of a range guard written to <out>.meta: flow keeps the "
+                         "default AMG parameters where the state is farther from every training "
+                         "window than --guard-quantile of the held-out report steps are (distance "
+                         "in these slots, standardised).  Use slots that describe the deck and are "
+                         "the same at any rank count, e.g. 25,19,11,27")
+    ap.add_argument("--guard-quantile", type=float, default=99.0)
+    ap.add_argument("--sample-every", type=int, default=0,
+                    help="also sample every k-th solve inside each reuse window (load_windows); "
+                         "the validation split and the offline check use the rebuild windows only")
+    ap.add_argument("--horizon", type=int, default=30,
+                    help="solves covered by the cost of an extra sample (--sample-every)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--seeds", type=int, nargs="+", default=None,
                     help="train one ensemble per seed (each with its own validation "
@@ -305,10 +350,30 @@ def main():
                     help="EMA decay for merging Fisher diagonals (default 0.9)")
     args = ap.parse_args()
 
-    X, di, ti, y, deck, grp, sweep, newton = load_windows(args.csvs, args.features,
-                                                          args.newton_block)
+    features = list(args.features)
+    gslots = args.guard_slots or []
+    XG, di, ti, y, deck, grp, sweep, newton, rebuild = load_windows(
+        args.csvs, features + gslots, args.newton_block, sample_every=args.sample_every,
+        horizon=args.horizon, return_rebuild=True)
+    X, G = XG[:, :len(features)], XG[:, len(features):]
+    if args.sample_every:
+        print(f"  samples every {args.sample_every} solves (horizon {args.horizon}): "
+              f"{rebuild.sum()} rebuild windows + {(~rebuild).sum()} extra samples")
     print(f"{len(y)} reuse windows from {len(args.csvs)} runs in "
           f"{len(set(sweep.tolist()))} sweep(s): {dict(Counter(deck.tolist()))}")
+    nonfinite = [s for s, ok in zip(features + gslots, np.isfinite(XG).all(0)) if not ok]
+    if nonfinite:
+        sys.exit(f"slots {nonfinite} are missing in some CSVs (old sweep logs?); "
+                 "add_convergence_columns.py adds the Newton convergence columns")
+    if args.standardise:
+        x_mean = X.mean(0).astype(np.float64)
+        x_std = X.std(0).astype(np.float64)
+        x_std[x_std < 1e-6] = 1.0
+        Xt = ((X - x_mean) / x_std).astype(np.float32)
+        print("  standardised inputs, slot: mean / std  " + ", ".join(
+            f"{s}: {m:.3g}/{v:.3g}" for s, m, v in zip(features, x_mean, x_std)))
+    else:
+        Xt = X
     y = targets(y, di, ti, deck, grp, sweep, newton, args.relative, args.newton_cost)
     if args.relative:
         print("  relative targets: log cost minus the default pair's mean per "
@@ -348,7 +413,9 @@ def main():
     names, inv, counts = np.unique(deck, return_inverse=True, return_counts=True)
     w = (len(deck) / (len(names) * counts))[inv].astype(np.float32)   # decks weigh equally
 
-    groups = sorted(set(grp))
+    # Split by the report steps of the rebuild windows, so --sample-every does
+    # not change the split; extra samples go with their report step.
+    groups = sorted(set(g for g, r in zip(grp, rebuild) if r))
     members, splits = [], []
     for seed in (args.seeds or [args.seed]):
         rng = np.random.default_rng(seed)
@@ -362,7 +429,7 @@ def main():
         splits.append((is_val, tr))
         for j in range(args.ensemble):
             idx = tr if j == 0 else np.random.default_rng(seed + j).choice(tr, len(tr))
-            members.append(train(X[idx], di[idx], ti[idx], y[idx], w[idx], X[is_val], di[is_val],
+            members.append(train(Xt[idx], di[idx], ti[idx], y[idx], w[idx], Xt[is_val], di[is_val],
                                  ti[is_val], y[is_val], w[is_val], args.hidden, args.depth,
                                  args.epochs, args.lr, args.batch, seed + j, args.patience,
                                  args.additive,
@@ -370,6 +437,14 @@ def main():
                                  ewc_lambda=args.ewc_lambda if ewc_anchor else 0.0))
     is_val, tr = splits[0]                         # first seed's split, for the checks below
     mlp = members[0] if len(members) == 1 else pack_ensemble(members, args.hidden, args.depth)
+    if args.standardise:
+        # W (x - mean) / std + b = (W / std) x + (b - (W / std) mean): flow feeds raw values
+        W0 = mlp.weights[0].astype(np.float64) / x_std[None, :]
+        mlp.biases[0] = (mlp.biases[0] - W0 @ x_mean).astype(np.float32)
+        mlp.weights[0] = W0.astype(np.float32)
+        check, _ = forward(mlp.weights, mlp.biases, X[:200])
+        ref = np.mean([forward(m.weights, m.biases, Xt[:200])[0] for m in members], 0)
+        print(f"  standardisation folded into the first layer (max difference {np.abs(check - ref).max():.1e})")
 
     # Offline check of the anchored rule on held-out windows of the default
     # run, each pick priced at its combination's mean cost on the deck.
@@ -379,14 +454,14 @@ def main():
         on = deck == dk
         price = {}
         for d, t in combos:
-            sel = on & (di == d) & (ti == t)
+            sel = on & rebuild & (di == d) & (ti == t)
             if sel.any():
                 price[(d, t)] = float(np.mean(y[sel]))
         if (0, 0) not in price:
             continue
         rel = {c: math.exp(price[c] - price[(0, 0)]) - 1 for c in price}
         best = min(price, key=price.get)
-        states = on & is_val & (di == 0) & (ti == 0)
+        states = on & is_val & rebuild & (di == 0) & (ti == 0)
         if not states.any():
             continue
         score = np.stack([sum(out[states, k] for k in slots(d, t, args.additive))
@@ -441,6 +516,47 @@ def main():
     mlp.weights[-1] *= -1.0
     mlp.biases[-1] *= -1.0
     export_binary_fallback(mlp, args.out)
+    if args.standardise or gslots:
+        write_meta(args.out + ".meta", features, G[rebuild], deck[rebuild], is_val[rebuild], gslots,
+                   args.guard_quantile)
+
+
+def nearest_distance(Z, ref, chunk=1024):
+    """Euclidean distance from each row of Z to its nearest row of ref."""
+    d = np.empty(len(Z))
+    for s in range(0, len(Z), chunk):
+        D = ((Z[s:s + chunk, None, :] - ref[None, :, :]) ** 2).sum(-1)
+        d[s:s + chunk] = np.sqrt(D.min(1))
+    return d
+
+
+def write_meta(path, features, G, deck, is_val, gslots, quantile):
+    """<model>.meta for NeuralCprPolicy::loadMeta(): the input layout and, with
+    guard slots, the range guard (standardised training points and threshold)."""
+    lines = ["# neural AMG model metadata (train_cpr_amg_policy.py)",
+             "layout " + " ".join(str(s) for s in features)]
+    if gslots:
+        g_mean = G.mean(0).astype(np.float64)
+        g_std = G.std(0).astype(np.float64)
+        g_std[g_std < 1e-6] = 1.0
+        Z = (G - g_mean) / g_std
+        dist = nearest_distance(Z[is_val], Z[~is_val])
+        thr = float(np.percentile(dist, quantile))
+        print(f"\nrange guard over slots {gslots}: threshold {thr:.3f} = {quantile:g}th percentile of the "
+              f"held-out report steps' distance to the other training windows")
+        for dk in sorted(set(deck.tolist())):
+            m = deck[is_val] == dk
+            print(f"  {dk:42s} held-out windows {m.sum():5d}, beyond the threshold {np.mean(dist[m] > thr):5.1%}")
+        pts = np.unique(np.round(Z, 5), axis=0)
+        lines += ["guard_slots " + " ".join(str(s) for s in gslots),
+                  "guard_mean " + " ".join(f"{v:.9g}" for v in g_mean),
+                  "guard_scale " + " ".join(f"{v:.9g}" for v in g_std),
+                  f"guard_threshold {thr:.9g}",
+                  f"guard_points {len(pts)}"]
+        lines += [" ".join(f"{v:.6g}" for v in p) for p in pts]
+    with open(path, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    print(f"wrote {path}" + (f" ({len(pts)} distinct guard points)" if gslots else ""))
 
 
 if __name__ == "__main__":

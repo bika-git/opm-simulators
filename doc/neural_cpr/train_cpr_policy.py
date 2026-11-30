@@ -94,7 +94,29 @@ FEATURE_COLS = [
 ]
 
 
-def normalise(row: dict) -> np.ndarray:
+def _lg(v) -> float:
+    """CprPolicyFeatures::lg: log10(max(v, 1e-30)) clamped to [-30, 30];
+    NaN for a missing value."""
+    if v is None or v == "":
+        return float("nan")
+    return float(np.clip(math.log10(max(float(v), 1e-30)), -30.0, 30.0))
+
+
+def normalise(row: dict, extended: bool = False) -> np.ndarray:
+    """Slots 0-20 of CprPolicyFeatures::toArray(); with extended=True also
+    slots 21-27 (plain log10 values; NaN where the CSV lacks the column):
+      21 cnv_ratio  22 mb_ratio  23 cnv0_ratio  24 cnv_contraction
+      25 dt_days  26 nl_residual_norm_owned  27 num_cells_owned"""
+    base = _normalise_base(row)
+    if not extended:
+        return base
+    ext = np.array([_lg(row.get(k)) for k in ("cnv_ratio", "mb_ratio", "cnv0_ratio", "cnv_contraction",
+                                               "dt_days", "nl_residual_norm_owned", "num_cells_owned")],
+                   dtype=np.float32)
+    return np.concatenate([base, ext])
+
+
+def _normalise_base(row: dict) -> np.ndarray:
     def c01(v):
         return float(np.clip(v, 0.0, 1.0))
 
