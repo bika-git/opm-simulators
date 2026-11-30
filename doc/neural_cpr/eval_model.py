@@ -134,6 +134,9 @@ def eval_amg(layers, args):
                      for i in range(len(y))])
     se = (pred - y) ** 2
     for tag, m in (("train split", ~is_val), (f"val split (seed {args.seed})", is_val)):
+        if not m.any():                          # e.g. one deck with --val-frac close to 1
+            print(f"  {tag:24s} n=    0")
+            continue
         mse = float(np.average(se[m], weights=w[m]))
         print(f"  {tag:24s} n={m.sum():5d}  mse={mse:.4f} "
               f"(≈ ±{100 * (math.exp(math.sqrt(mse)) - 1):.0f}% per window)")
