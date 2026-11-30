@@ -178,6 +178,17 @@ public:
      */
     virtual int getSolveCount() const = 0;
 
+    /**
+     * \brief Pass the Newton convergence measures of the state about to be solved for.
+     *
+     * Called before prepare() with the largest CNV and the largest mass-balance
+     * value over the reservoir equations of the convergence check that preceded
+     * the solve, each divided by its strict tolerance.  Both are global values,
+     * the same on every rank.  Used as inputs of the neural CPR policies; the
+     * default ignores them.
+     */
+    virtual void setNewtonConvergence(double /* cnv_ratio */, double /* mb_ratio */) {}
+
 protected:
 
     /**

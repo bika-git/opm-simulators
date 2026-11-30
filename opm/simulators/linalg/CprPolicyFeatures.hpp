@@ -26,18 +26,24 @@
 
 namespace Opm {
 
-/// Fourteen scalar features describing the linear system and Newton state
-/// at the moment ISTLSolver::prepare() is called.
+/// Scalar features describing the linear system and Newton state at the
+/// moment ISTLSolver::prepare() is called.
 ///
-/// toArray() normalises each value to approximately [0, 1] using log
-/// transforms and clamping so no per-run standardisation is needed at
-/// inference time.  The normalisation constants are chosen to cover the
-/// dynamic ranges typical of OPM reservoir simulations.
+/// toArray() maps slots 0-20 to approximately [0, 1] with log transforms and
+/// clamping, and returns slots 21-27 as plain log10 values.  The Python
+/// mirror is normalise() in doc/neural_cpr/train_cpr_policy.py.
 struct CprPolicyFeatures {
     double dt_days              = 1.0;  ///< current timestep in days
     double dt_ratio             = 1.0;  ///< dt / prev_dt  (1.0 on the first step)
-    double nl_residual_norm     = 1.0;  ///< L2 norm of the assembled right-hand side
-    double nl_residual_reduce   = 1.0;  ///< norm / norm_at_nl_iter_0  (1.0 on iter 0)
+    /// L2 norm of the assembled right-hand side over all local rows of all
+    /// ranks, overlap rows included.  Their entries do not converge, so in a
+    /// parallel run the norm has a floor that depends on the partitioning;
+    /// see nl_residual_norm_owned.
+    double nl_residual_norm     = 1.0;
+    /// nl_residual_norm / its value at the previous linear solve (the previous
+    /// Newton iteration within a timestep; at Newton iteration 0 the last solve
+    /// of the previous attempt).  1.0 on the first solve.
+    double nl_residual_reduce   = 1.0;
     double nl_iteration         = 0.0;  ///< Newton iteration index (0-based)
     double nnz_per_row          = 7.0;  ///< average non-zeros per block row (cached)
     double diag_dominance       = 1.0;  ///< sum_i ||a_ii||_F / sum_i sum_{j≠i} ||a_ij||_F over all owned rows, all ranks
@@ -54,8 +60,21 @@ struct CprPolicyFeatures {
     double prev2_linsolver_iters    = 0.0;  ///< Krylov iterations two solves ago (trend signal)
     double condition_number_estimate= 1.0;  ///< max_diag / min_diag over sampled rows
     double bhp_well_fraction        = 0.0;  ///< fraction of wells currently on BHP control
+    // Newton convergence measures (AbstractISTLSolver::setNewtonConvergence):
+    // flow's own convergence values of the state about to be solved for, each
+    // divided by its strict tolerance, so dimensionless and independent of the
+    // partitioning.
+    double cnv_ratio                = 1.0;  ///< max over equations of CNV / tolerance
+    double mb_ratio                 = 1.0;  ///< max over equations of mass balance / tolerance
+    double cnv0_ratio               = 1.0;  ///< cnv_ratio at Newton iteration 0 of this attempt
+    double cnv_contraction          = 1.0;  ///< cnv_ratio / its value at the previous Newton iteration (1.0 at iteration 0)
+    /// L2 norm of the right-hand side over the owned rows of all ranks only.
+    double nl_residual_norm_owned   = 1.0;
+    /// Number of cells, counting each once (owned rows of all ranks).
+    /// num_cells_log counts overlap cells on every rank that holds them.
+    double num_cells_owned          = 1.0;
 
-    static constexpr int kNumFeatures = 21;
+    static constexpr int kNumFeatures = 28;
 
     /// Return all features normalised to approximately [0, 1].
     std::array<float, kNumFeatures> toArray() const
@@ -98,8 +117,24 @@ struct CprPolicyFeatures {
             // 20: nl_residual_norm on a wider log scale (1e-14 → 0, 1e4 → 1).  Slot 2
             // is not clipped and runs to 1.0..1.22 on black-oil decks (norms 1..1e3
             // in field units); below 1e4 slot 20 is slot 2 scaled by 14/18.
-            c01((std::log10(std::max(nl_residual_norm, 1e-14)) + 14.0) / 18.0)
+            c01((std::log10(std::max(nl_residual_norm, 1e-14)) + 14.0) / 18.0),
+            // 21-27: plain log10 values, not scaled to [0, 1]; models that read
+            // them are trained on standardised inputs with the standardisation
+            // folded into their first layer (train_cpr_amg_policy.py --standardise).
+            lg(cnv_ratio),                // 21
+            lg(mb_ratio),                 // 22
+            lg(cnv0_ratio),               // 23
+            lg(cnv_contraction),          // 24
+            lg(dt_days),                  // 25
+            lg(nl_residual_norm_owned),   // 26
+            lg(num_cells_owned)           // 27
         }};
+    }
+
+    /// log10 of a non-negative value, kept finite: log10(max(v, 1e-30)) clamped to [-30, 30].
+    static float lg(double v)
+    {
+        return static_cast<float>(std::clamp(std::log10(std::max(v, 1e-30)), -30.0, 30.0));
     }
 };
 

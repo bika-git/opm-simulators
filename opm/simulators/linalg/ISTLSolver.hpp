@@ -63,6 +63,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <any>
 #include <chrono>
 #include <cstdlib>
@@ -70,6 +71,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -341,6 +343,7 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
 
             initNeuralPolicy();
             initAbortPolicy();
+            initRetryPolicy();
         }
 
         // Drop the cached matrix pointer so initPrepare() sees the next matrix
@@ -469,6 +472,33 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                                  "coarsening target, min gain " + std::to_string(min_gain_));
             }
 
+            // OPM_NEURAL_CPR_DEFAULTS_AFTER_FAILURE=0: behave as the committed
+            // version 4d2e7cb4c, where a linear solve that fails by throwing
+            // (the usual failure: the iteration cap is reached) left the
+            // failed-solve flag unchanged, so the models also decided at the
+            // first setup after it.  Default (unset or 1): the flag is set and
+            // that setup uses the defaults.  A give-up of the abort policy sets
+            // the flag either way, as in 4d2e7cb4c.
+            if (const char* e = std::getenv("OPM_NEURAL_CPR_DEFAULTS_AFTER_FAILURE");
+                e && std::string(e) == "0") {
+                defaults_after_failure_ = false;
+                if (rank0)
+                    OpmLog::info("NeuralCprPolicy: no fallback to the defaults after a "
+                                 "failed linear solve (as in 4d2e7cb4c)");
+            }
+
+            // OPM_NEURAL_CPR_AMG_AFTER_FAILURE=1: the AMG model keeps the default
+            // damping and coarsening target until the run's first linear-solver
+            // failure, then decides at every setup for the rest of the run.
+            // Give-ups of the abort policy do not count.  Off by default.
+            if (const char* e = std::getenv("OPM_NEURAL_CPR_AMG_AFTER_FAILURE");
+                e && std::string(e) == "1") {
+                amg_after_failure_ = true;
+                if (rank0)
+                    OpmLog::info("NeuralCprPolicy: the AMG model keeps the defaults until "
+                                 "the first linear-solver failure");
+            }
+
             // OPM_NEURAL_CPR_AMG_WEIGHTS=file: a second, AMG-parameter model
             // that runs together with the variant model of OPM_NEURAL_CPR_WEIGHTS.
             // At each setup rebuild the variant model picks the CPR variant,
@@ -525,7 +555,11 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                            // their positions.
                            "well_density,nl_residual_trend,"
                            "num_phases,dt_cut_count,prev2_linsolver_iters,"
-                           "condition_number_estimate,bhp_well_fraction\n";
+                           "condition_number_estimate,bhp_well_fraction,"
+                           // Newton convergence measures and the owned-row
+                           // norm (slots 21-24, 26 of toArray()).
+                           "cnv_ratio,mb_ratio,cnv0_ratio,cnv_contraction,"
+                           "nl_residual_norm_owned,num_cells_owned\n";
                 }
                 OpmLog::info("NeuralCprPolicy: sweep logging to "
                              + std::string(log_path));
@@ -536,7 +570,9 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
         /// OPM_CPR_ABORT_THRESHOLD (default 0.95) is the probability of the
         /// attempt being chopped above which the solve's iteration budget is set
         /// to zero.  Independent of the config policy; off in sweep mode, which
-        /// records unperturbed runs.
+        /// records unperturbed runs.  An optional <model>.meta file selects the
+        /// residual inputs (2-norm or Flow's CNV) and the input layout, see
+        /// NeuralAbortPolicy; the log line at load time says which are in use.
         void initAbortPolicy()
         {
             const char* path = std::getenv("OPM_CPR_ABORT_MODEL");
@@ -544,21 +580,104 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                 return;
             const char* thr = std::getenv("OPM_CPR_ABORT_THRESHOLD");
             abort_policy_ = std::make_unique<NeuralAbortPolicy>(path, thr ? std::stod(thr) : 0.95);
-            if (!abort_policy_->isLoaded()) {
+            int loaded = abort_policy_->isLoaded() ? 1 : 0;
+            if (isParallel()) {
+                // Every rank reads the model and its .meta file, and decideAbort()
+                // (and abortFeatures() with the 2-norm residual) contain
+                // collectives: the ranks must agree on whether the policy is on
+                // and on its residual source.
+                const auto& comm = simulator_.gridView().comm();
+                const int cnv = (abort_policy_->residual() == NeuralAbortPolicy::Residual::Cnv) ? 1 : 0;
+                if (comm.min(loaded) == 0) {
+                    loaded = 0;
+                } else if (comm.min(cnv) != comm.max(cnv)) {
+                    loaded = 0;
+                    if (comm.rank() == 0)
+                        OpmLog::warning("NeuralAbortPolicy: the ranks read different residual "
+                                        "sources from " + std::string(path) + ".meta — aborts disabled");
+                }
+            }
+            if (!loaded) {
                 abort_policy_.reset();
                 return;
             }
             if (simulator_.gridView().comm().rank() == 0)
                 OpmLog::info("NeuralAbortPolicy: loaded model from " + std::string(path)
                              + " (abort above probability "
-                             + std::to_string(abort_policy_->threshold()) + ")");
+                             + std::to_string(abort_policy_->threshold()) + "); "
+                             + abort_policy_->describeInputs());
+        }
+
+        /// OPM_CPR_RETRY_MAXITER=N (N > 0) enables the failed-solve retry.  A
+        /// linear solve that misses the relaxed tolerance is normally reported
+        /// as a failure at once, and flow chops the time step.  With the retry,
+        /// the preconditioner is first rebuilt on the current matrix and the
+        /// solve repeated from the same start with at most N iterations; only if
+        /// that also misses the relaxed tolerance is the failure reported.  Off
+        /// in sweep mode, which records unperturbed runs.
+        void initRetryPolicy()
+        {
+            const char* n = std::getenv("OPM_CPR_RETRY_MAXITER");
+            if (!n || !*n || sweep_mode_)
+                return;
+            retry_maxiter_ = std::max(0, std::atoi(n));
+            if (retry_maxiter_ > 0 && simulator_.gridView().comm().rank() == 0)
+                OpmLog::info("Linear solver: a failed solve is retried once with a rebuilt "
+                             "preconditioner and at most " + std::to_string(retry_maxiter_)
+                             + " iterations (OPM_CPR_RETRY_MAXITER)");
+        }
+
+        /// Rebuild the preconditioner on the current matrix and repeat a failed
+        /// solve from its start (\p x0, \p b0), with at most retry_maxiter_
+        /// iterations.  \p result becomes the retry's result, with the
+        /// iterations of both solves.  The solver built here is replaced at the
+        /// next prepare(), so later solves use the normal settings.  All ranks
+        /// take the same branch, since the convergence result is global.
+        void retrySolve(Vector& x, const Vector& x0, const Vector& b0,
+                        Dune::InverseOperatorResult& result)
+        {
+            OPM_TIMEBLOCK(flexibleSolverRetry);
+            const int first_its = result.iterations;
+            const double first_reduction = result.reduction;
+            auto& prm = prm_[activeSolverNum_];
+            const int maxiter = prm.get("maxiter", 20);
+            prm.put("maxiter", std::max(maxiter, retry_maxiter_));
+            force_recreate_ = true;
+            prepareFlexibleSolver();
+            x = x0;
+            *rhs_ = b0;
+            Dune::InverseOperatorResult retry;
+            flexibleSolver_[activeSolverNum_].solver_->apply(x, *rhs_, retry);
+            prm.put("maxiter", maxiter);
+            force_recreate_ = true;   // next prepare(): normal settings, current matrix
+
+            const double relaxed = parameters_[activeSolverNum_].relaxed_linear_solver_reduction_;
+            const bool ok = retry.converged || retry.reduction < relaxed;
+            ++retry_count_;
+            if (ok)
+                ++retry_success_;
+            if (simulator_.gridView().comm().rank() == 0)
+                OpmLog::debug(fmt::format("Linear solve retry {}: first solve reduction {:.3e} after {} "
+                                          "iterations; rebuilt preconditioner: reduction {:.3e} after {} "
+                                          "iterations, {} ({} of {} retries succeeded)",
+                                          retry_count_, first_reduction, first_its, retry.reduction,
+                                          retry.iterations, ok ? "accepted" : "failed",
+                                          retry_success_, retry_count_));
+            retry.iterations += first_its;
+            result = retry;
         }
 
         /// Features of the abort policy for the solve about to start, in the
         /// order of train_abort_policy.py (abort_feasibility.py --features
         /// solver): what the linear solver knows about the timestep attempt.
         /// Updates the per-attempt history, so call it once per solve, on all
-        /// ranks (the residual norm is a global reduction).
+        /// ranks (with the 2-norm residual it contains a global reduction).
+        /// The last five come from the residual r of the state being solved
+        /// for: r, r - first r of the attempt, r - previous r, r - smallest r
+        /// of the attempt, share of increases.  r = log10 of the right-hand
+        /// side's 2-norm (default; overlap rows included, so it depends on the
+        /// number of ranks), or with "residual cnv" in the model's .meta file
+        /// log10 of Flow's CNV measure (newton_cnv_ratio_, global).
         NeuralAbortPolicy::Features abortFeatures(const bool rebuild)
         {
             constexpr double itsScale = 20.0;  // feature scaling used in training
@@ -589,8 +708,12 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
             s.age = rebuild ? 0 : s.age + 1;
             if (j > 0)
                 s.its.push_back(cached_linsolver_iters_);
-            const double norm = std::sqrt(simulator_.gridView().comm().sum(rhs_->two_norm2()));
-            s.res.push_back(std::log10(std::max(norm, 1e-30)));
+            const bool cnv = abort_policy_
+                && abort_policy_->residual() == NeuralAbortPolicy::Residual::Cnv;
+            const double resid = cnv
+                ? newton_cnv_ratio_
+                : std::sqrt(simulator_.gridView().comm().sum(rhs_->two_norm2()));
+            s.res.push_back(std::log10(std::max(resid, 1e-30)));
 
             const double r = s.res.back();
             int ups = 0;
@@ -644,11 +767,17 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
             }
             if (isParallel())
                 simulator_.gridView().comm().broadcast(&abort, 1, 0);
-            if (abort && rank0)
+            if (abort && rank0) {
+                // The inputs follow, so that a run's decisions can be checked
+                // against an offline replay of the same features.
+                std::string inputs;
+                for (const float v : x)
+                    inputs += " " + std::to_string(v);
                 OpmLog::debug("NeuralAbortPolicy: giving up on the timestep attempt before "
                               "the solve of Newton iteration "
                               + std::to_string(simulator_.problem().iterationContext().iteration())
-                              + " (p=" + std::to_string(p) + ")");
+                              + " (p=" + std::to_string(p) + ") features:" + inputs);
+            }
             return abort != 0;
         }
 
@@ -694,7 +823,13 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                 << last_feat_.dt_cut_count               << ","
                 << last_feat_.prev2_linsolver_iters      << ","
                 << last_feat_.condition_number_estimate  << ","
-                << last_feat_.bhp_well_fraction          << "\n";
+                << last_feat_.bhp_well_fraction          << ","
+                << last_feat_.cnv_ratio                  << ","
+                << last_feat_.mb_ratio                   << ","
+                << last_feat_.cnv0_ratio                 << ","
+                << last_feat_.cnv_contraction            << ","
+                << last_feat_.nl_residual_norm_owned     << ","
+                << last_feat_.num_cells_owned            << "\n";
             sweep_log_->flush();
         }
 
@@ -715,15 +850,46 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
             feat.dt_days          = dt_s / 86400.0;
             feat.dt_ratio         = (prev_dt_ > 0.0) ? dt_s / prev_dt_ : 1.0;
 
-            // Use the global residual norm so the feature value matches what the
-            // sweep (always serial, single-process) recorded during training.
-            // In serial gcomm.sum() is a no-op; in parallel it does AllReduce.
+            // Sum over all local rows, overlap rows included (kept as it was:
+            // trained models read it).  nl_residual_norm_owned below is the
+            // partition-independent version.
             feat.nl_residual_norm = std::sqrt(gcomm.sum(rhs_->two_norm2()));
             feat.nl_residual_reduce = (prev_residual_norm_ > 0.0)
                                      ? feat.nl_residual_norm / prev_residual_norm_
                                      : 1.0;
             feat.nl_iteration = double(
                 simulator_.problem().iterationContext().iteration());
+
+            // Owner cells come first (enforced in the constructor), so the
+            // owned rows are [0, numOwned).
+            if (cached_owned_rows_ == 0)
+                cached_owned_rows_ = detail::numMatrixRowsToUseInSolver(
+                    simulator_.vanguard().grid(), true);
+            {
+                const std::size_t nOwned = std::min(cached_owned_rows_, rhs_->size());
+                double local = 0.0;
+                for (std::size_t i = 0; i < nOwned; ++i)
+                    local += (*rhs_)[i].two_norm2();
+                feat.nl_residual_norm_owned = std::sqrt(gcomm.sum(local));
+                if (cached_owned_cells_ <= 0.0)
+                    cached_owned_cells_ = static_cast<double>(gcomm.sum(nOwned));
+                feat.num_cells_owned = cached_owned_cells_;
+            }
+
+            // Newton convergence measures of the state being solved for
+            // (setNewtonConvergence, global values).  The contraction compares
+            // with the previous Newton iteration of the same attempt.
+            feat.cnv_ratio = newton_cnv_ratio_;
+            feat.mb_ratio = newton_mb_ratio_;
+            if (feat.nl_iteration == 0.0) {
+                cnv0_ratio_ = newton_cnv_ratio_;
+                feat.cnv_contraction = 1.0;
+            } else {
+                feat.cnv_contraction = (prev_cnv_ratio_ > 0.0)
+                    ? newton_cnv_ratio_ / prev_cnv_ratio_ : 1.0;
+            }
+            feat.cnv0_ratio = cnv0_ratio_;
+            prev_cnv_ratio_ = newton_cnv_ratio_;
 
             // nnz_per_row: sparsity pattern is fixed for the whole simulation.
             if (cached_nnz_per_row_ < 0.0)
@@ -737,9 +903,6 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
             // owned rows are [0, numOwned); overlap rows are skipped so that
             // no cell is counted on more than one rank.
             if (feat.nl_iteration == 0.0) {
-                if (cached_owned_rows_ == 0)
-                    cached_owned_rows_ = detail::numMatrixRowsToUseInSolver(
-                        simulator_.vanguard().grid(), true);
                 const auto [diag_local, off_local] =
                     computeDiagOffdiagSums(M, std::min(cached_owned_rows_, M.N()));
                 const double diag_sum = gcomm.sum(diag_local);
@@ -918,8 +1081,14 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
             const bool rank0 = (simulator_.gridView().comm().rank() == 0);
             int choice[2] = {0, 0};
             float gain = 0.0f;
-            if (rank0 && !last_solve_failed_) {
-                const auto [d, t] = policy.chooseAmgAnchored(feat, min_gain, &gain);
+            bool outside = false;
+            double distance = 0.0;
+            // OPM_NEURAL_CPR_AMG_AFTER_FAILURE=1: defaults until the first
+            // linear-solver failure of the run.
+            const bool waiting = amg_after_failure_ && !linear_failure_seen_;
+            if (rank0 && !last_solve_failed_ && !waiting) {
+                const auto [d, t] = policy.chooseAmgAnchored(feat, min_gain, &gain,
+                                                             &outside, &distance);
                 choice[0] = d;
                 choice[1] = t;
             }
@@ -934,7 +1103,14 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                               + std::to_string(NeuralCprPolicy::kAmgDamping[choice[0]])
                               + " coarsenTarget="
                               + std::to_string(NeuralCprPolicy::kAmgCoarsenTarget[choice[1]])
-                              + " gain=" + std::to_string(gain));
+                              + " gain=" + std::to_string(gain)
+                              + (last_solve_failed_ ? " (after a failed solve: defaults)" : "")
+                              + (waiting && !last_solve_failed_
+                                 ? " (waiting for the first linear-solver failure: defaults)" : "")
+                              + (policy.hasGuard()
+                                 ? " guard_distance=" + std::to_string(distance)
+                                   + (outside ? " outside_training_range" : "")
+                                 : ""));
         }
 
         /// Choose the CPR variant for the setup about to be built and update
@@ -1157,6 +1333,12 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
             // rhs_ = &b; // Must be handled in prepare() instead.
         }
 
+        void setNewtonConvergence(double cnv_ratio, double mb_ratio) override
+        {
+            newton_cnv_ratio_ = cnv_ratio;
+            newton_mb_ratio_ = mb_ratio;
+        }
+
         void getResidual(Vector& b) const override
         {
             b = *rhs_;
@@ -1200,7 +1382,13 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                                     comm_.get());
             }
 
-            // Solve system.
+            // Solve system.  apply() overwrites the right-hand side, so keep
+            // the start of the solve for a retry (OPM_CPR_RETRY_MAXITER).
+            std::optional<Vector> x0, b0;
+            if (retry_maxiter_ > 0) {
+                x0.emplace(x);
+                b0.emplace(*rhs_);
+            }
             Dune::InverseOperatorResult result;
             {
                 OPM_TIMEBLOCK(flexibleSolverApply);
@@ -1213,14 +1401,47 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                     writeSweepRow(solve_ms);
                 }
             }
+            if (retry_maxiter_ > 0 && !result.converged
+                && result.reduction >= parameters_[activeSolverNum_].relaxed_linear_solver_reduction_) {
+                retrySolve(x, *x0, *b0, result);
+            }
 
             iterations_              = result.iterations;
             prev2_linsolver_iters_   = cached_linsolver_iters_;  // shift history
             cached_linsolver_iters_  = result.iterations;
 
-            // Check convergence, iterations etc.
-            last_solve_failed_ = !checkConvergence(result);
+            // Check convergence, iterations etc.  checkConvergence() throws for
+            // a hard failure, so set the flag on that path too; otherwise the
+            // next prepare() sees prev_solve_failed = 0 after a chopped attempt
+            // and the policies' "defaults after a failed solve" never applies.
+            // OPM_NEURAL_CPR_DEFAULTS_AFTER_FAILURE=0 leaves the flag unchanged
+            // on that path, as 4d2e7cb4c did.
+            try {
+                last_solve_failed_ = !checkConvergence(result);
+            }
+            catch (...) {
+                if (defaults_after_failure_)
+                    last_solve_failed_ = true;
+                noteLinearFailure();
+                throw;
+            }
+            if (last_solve_failed_)
+                noteLinearFailure();
             return !last_solve_failed_;
+        }
+
+        /// A linear solve failed (not a give-up of the abort policy, which
+        /// throws before the convergence check).  The first one switches on the
+        /// AMG model under OPM_NEURAL_CPR_AMG_AFTER_FAILURE=1.
+        void noteLinearFailure()
+        {
+            if (linear_failure_seen_)
+                return;
+            linear_failure_seen_ = true;
+            if (amg_after_failure_ && simulator_.gridView().comm().rank() == 0)
+                OpmLog::info("NeuralCprPolicy: first linear-solver failure at day "
+                             + std::to_string(simulator_.time() / 86400.0)
+                             + "; the AMG model decides from the next setup on");
         }
 
 
@@ -1509,6 +1730,13 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
         std::unique_ptr<NeuralCprPolicy> amg_policy_;
         float           amg_min_gain_         = 0.05f; ///< its min gain (OPM_NEURAL_CPR_AMG_MIN_GAIN)
         bool            last_solve_failed_    = false;
+        /// OPM_NEURAL_CPR_DEFAULTS_AFTER_FAILURE (false = as 4d2e7cb4c: a throwing
+        /// failure does not set last_solve_failed_)
+        bool            defaults_after_failure_ = true;
+        /// OPM_NEURAL_CPR_AMG_AFTER_FAILURE: the AMG model waits for the first
+        /// linear-solver failure
+        bool            amg_after_failure_    = false;
+        bool            linear_failure_seen_  = false;  ///< a linear solve of this run failed (abort give-ups excluded)
         bool            policy_cfg_valid_     = false;  ///< true once last_policy_cfg_ is set
         CprPolicyAction last_policy_cfg_;               ///< last action written into prm_
         double          prev_dt_              = 0.0;    ///< dt from the previous prepare() call (s)
@@ -1517,11 +1745,16 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
         int             cached_linsolver_iters_  = 0;  ///< Krylov iterations from last solve()
         int             prev2_linsolver_iters_   = 0;  ///< Krylov iterations two solves ago
         int             dt_cut_count_            = 0;  ///< consecutive timestep cuts
+        double          newton_cnv_ratio_        = 1.0; ///< setNewtonConvergence(): max CNV / tolerance
+        double          newton_mb_ratio_         = 1.0; ///< setNewtonConvergence(): max mass balance / tolerance
+        double          cnv0_ratio_              = 1.0; ///< newton_cnv_ratio_ at Newton iteration 0 of the attempt
+        double          prev_cnv_ratio_          = 0.0; ///< newton_cnv_ratio_ at the previous prepare()
 
         // Feature caches (avoid recomputing invariants)
         mutable double cached_nnz_per_row_         = -1.0;  ///< permanent after first call
         mutable double cached_diag_dominance_       =  1.0;  ///< refreshed on Newton iter 0
         mutable std::size_t cached_owned_rows_      =  0;    ///< owned (interior) rows of this rank, set once
+        mutable double cached_owned_cells_          =  0.0;  ///< owned rows summed over the ranks, set once
         mutable double cached_num_wells_            =  0.0;  ///< global well count, refreshed on iter 0
         mutable double cached_global_cells_         =  0.0;  ///< global cell count, refreshed on iter 0
         mutable double cached_condition_number_     =  1.0;  ///< refreshed on Newton iter 0
@@ -1534,6 +1767,11 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
         int               last_episode_idx_ = 0; ///< simulator episode index at last prepare()
         double            last_setup_ms_    = 0.0; ///< prepareFlexibleSolver() wall time (ms)
         bool              last_setup_rebuilt_ = false; ///< last prepareFlexibleSolver() rebuilt the solver
+
+        // Failed-solve retry (OPM_CPR_RETRY_MAXITER)
+        int retry_maxiter_ = 0;   ///< iteration budget of the retry; 0 = off
+        int retry_count_ = 0;     ///< failed solves retried so far
+        int retry_success_ = 0;   ///< retries that met the relaxed tolerance
 
         // Neural early-abort policy (OPM_CPR_ABORT_MODEL)
         std::unique_ptr<NeuralAbortPolicy> abort_policy_;

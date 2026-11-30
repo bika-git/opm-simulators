@@ -124,7 +124,124 @@ NeuralCprPolicy::NeuralCprPolicy(const std::string& model_path)
                 OpmLog::info("NeuralCprPolicy: AMG input layout " + std::string(env));
             }
         }
+        if (valid_)
+            loadMeta(model_path + ".meta");
     }
+}
+
+// Metadata written next to a model by train_cpr_amg_policy.py, one keyword per
+// line ('#' starts a comment), guard_points last:
+//   layout i0 i1 ...                  input layout, indices into toArray()
+//   guard_slots j0 j1 ...             slots the range guard measures
+//   guard_mean m0 m1 ...              their training mean ...
+//   guard_scale s0 s1 ...             ... and scale (standard deviation)
+//   guard_threshold t                 largest accepted distance
+//   guard_points n                    followed by n lines of standardised points
+// OPM_NEURAL_CPR_GUARD=0 disables the guard.
+void NeuralCprPolicy::loadMeta(const std::string& meta_path)
+{
+    std::ifstream f(meta_path);
+    if (!f.is_open())
+        return;
+
+    std::vector<int> layout, slots;
+    std::vector<double> mean, scale;
+    std::vector<float> points;
+    double threshold = -1.0;
+    long npoints = -1;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#')
+            continue;
+        std::istringstream ss(line);
+        std::string key;
+        ss >> key;
+        if (key == "layout") {
+            for (int v; ss >> v;) layout.push_back(v);
+        } else if (key == "guard_slots") {
+            for (int v; ss >> v;) slots.push_back(v);
+        } else if (key == "guard_mean") {
+            for (double v; ss >> v;) mean.push_back(v);
+        } else if (key == "guard_scale") {
+            for (double v; ss >> v;) scale.push_back(v);
+        } else if (key == "guard_threshold") {
+            ss >> threshold;
+        } else if (key == "guard_points") {
+            ss >> npoints;
+            const long nvalues = npoints * static_cast<long>(slots.size());
+            points.reserve(std::max(nvalues, 0L));
+            double v;
+            for (long k = 0; k < nvalues && (f >> v); ++k)
+                points.push_back(static_cast<float>(v));
+            break;
+        }
+    }
+
+    const int nf = CprPolicyFeatures::kNumFeatures;
+    if (!layout.empty()) {
+        const bool fits = static_cast<int>(layout.size()) == model_input_size_
+            && std::all_of(layout.begin(), layout.end(), [nf](int i) { return i >= 0 && i < nf; });
+        if (!fits) {
+            OpmLog::warning("NeuralCprPolicy: the layout in " + meta_path + " does not fit the model ("
+                            + std::to_string(model_input_size_) + " inputs, "
+                            + std::to_string(nf) + " features in this build) — model disabled");
+            valid_ = false;
+            return;
+        }
+        layout_ = layout;
+        std::string s;
+        for (int i : layout_) s += " " + std::to_string(i);
+        OpmLog::info("NeuralCprPolicy: input layout from " + meta_path + ":" + s);
+        if (!amg_features_.empty()) {
+            OpmLog::warning("NeuralCprPolicy: OPM_NEURAL_CPR_AMG_FEATURES ignored, the model has its own layout");
+            amg_features_.clear();
+        }
+    }
+
+    if (slots.empty())
+        return;
+    const std::size_t dim = slots.size();
+    const bool guard_ok = mean.size() == dim && scale.size() == dim && threshold > 0.0
+        && npoints > 0 && points.size() == static_cast<std::size_t>(npoints) * dim
+        && std::all_of(slots.begin(), slots.end(), [nf](int i) { return i >= 0 && i < nf; })
+        && std::all_of(scale.begin(), scale.end(), [](double s) { return s > 0.0; });
+    if (!guard_ok) {
+        OpmLog::warning("NeuralCprPolicy: incomplete range guard in " + meta_path + " — model disabled");
+        valid_ = false;
+        return;
+    }
+    guard_slots_ = slots;
+    guard_mean_ = mean;
+    guard_scale_ = scale;
+    guard_points_ = std::move(points);
+    guard_threshold_ = threshold;
+    const char* env = std::getenv("OPM_NEURAL_CPR_GUARD");
+    guard_enabled_ = !(env && std::string(env) == "0");
+    std::string s;
+    for (int i : guard_slots_) s += " " + std::to_string(i);
+    OpmLog::info("NeuralCprPolicy: range guard " + std::string(guard_enabled_ ? "on" : "off (OPM_NEURAL_CPR_GUARD=0)")
+                 + ", " + std::to_string(npoints) + " training points over slots" + s
+                 + ", threshold " + std::to_string(guard_threshold_));
+}
+
+double NeuralCprPolicy::guardDistance(const std::array<float, CprPolicyFeatures::kNumFeatures>& arr) const
+{
+    const std::size_t dim = guard_slots_.size();
+    std::vector<double> z(dim);
+    for (std::size_t j = 0; j < dim; ++j)
+        z[j] = (arr[guard_slots_[j]] - guard_mean_[j]) / guard_scale_[j];
+    double best = std::numeric_limits<double>::infinity();
+    const std::size_t n = guard_points_.size() / dim;
+    for (std::size_t i = 0; i < n; ++i) {
+        const float* p = &guard_points_[i * dim];
+        double s = 0.0;
+        for (std::size_t j = 0; j < dim && s < best; ++j) {
+            const double d = z[j] - p[j];
+            s += d * d;
+        }
+        best = std::min(best, s);
+    }
+    return std::sqrt(best);
 }
 
 // ---------------------------------------------------------------------------
@@ -200,17 +317,35 @@ int NeuralCprPolicy::chooseAnchored(const CprPolicyFeatures& feat, int anchor,
 }
 
 std::pair<int, int> NeuralCprPolicy::chooseAmgAnchored(const CprPolicyFeatures& feat,
-                                                       float min_gain, float* out_gain) const
+                                                       float min_gain, float* out_gain,
+                                                       bool* out_outside,
+                                                       double* out_guard_distance) const
 {
     if (out_gain) *out_gain = 0.0f;
+    if (out_outside) *out_outside = false;
+    if (out_guard_distance) *out_guard_distance = 0.0;
     if (!valid_)
         return {0, 0};
 
     // No forbidden-label mask here: the outputs are AMG parameter levels.
     auto arr = feat.toArray();
+
+    // Range guard: away from the training points the model extrapolates, so
+    // keep the defaults there.
+    if (guard_enabled_) {
+        const double dist = guardDistance(arr);
+        if (out_guard_distance) *out_guard_distance = dist;
+        if (!(dist <= guard_threshold_)) {
+            if (out_outside) *out_outside = true;
+            return {0, 0};
+        }
+    }
+
     Opm::ML::Tensor<float> in(model_input_size_);
     for (int i = 0; i < model_input_size_; ++i)
-        in(i) = arr[amg_features_.empty() ? amgFeatureIndex(model_input_size_, i) : amg_features_[i]];
+        in(i) = arr[!layout_.empty() ? layout_[i]
+                    : amg_features_.empty() ? amgFeatureIndex(model_input_size_, i)
+                    : amg_features_[i]];
     Opm::ML::Tensor<float> res;
     const auto nd = static_cast<int>(kAmgDamping.size());
     const auto nt = static_cast<int>(kAmgCoarsenTarget.size());
