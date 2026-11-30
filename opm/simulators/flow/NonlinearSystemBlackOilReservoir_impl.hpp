@@ -430,6 +430,35 @@ solveJacobianSystem(BVector& x)
     auto& residual = this->simulator_.model().linearizer().residual();
     auto& linSolver = this->simulator_.model().newtonMethod().linearSolver();
 
+    // Hand the linear solver the convergence measures of the state it is
+    // about to solve for: the largest CNV and the largest mass-balance value
+    // over the reservoir equations of the latest convergence check, each over
+    // its strict tolerance (inputs of the neural CPR policies).
+    {
+        double cnv = 0.0;
+        double mb = 0.0;
+        if (!this->convergence_reports_.empty() &&
+            !this->convergence_reports_.back().report.empty())
+        {
+            using RF = ConvergenceReport::ReservoirFailure;
+            const auto& rep = this->convergence_reports_.back().report.back();
+            for (const auto& m : rep.reservoirConvergence()) {
+                const bool energy = has_energy_ && m.phase() == static_cast<int>(contiEnergyEqIdx);
+                if (m.type() == RF::Type::Cnv) {
+                    const double tol = energy ? this->param_.tolerance_cnv_energy_
+                                              : this->param_.tolerance_cnv_;
+                    cnv = std::max(cnv, m.value() / tol);
+                }
+                else if (m.type() == RF::Type::MassBalance) {
+                    const double tol = energy ? this->param_.tolerance_energy_balance_
+                                              : this->param_.tolerance_mb_;
+                    mb = std::max(mb, m.value() / tol);
+                }
+            }
+        }
+        linSolver.setNewtonConvergence(cnv, mb);
+    }
+
     const int numSolvers = linSolver.numAvailableSolvers();
     if (numSolvers > 1 && (linSolver.getSolveCount() % 100 == 0)) {
         if (this->terminal_output_) {

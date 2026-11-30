@@ -93,8 +93,18 @@ public:
     /// level pair with the highest score if it beats the default pair (0, 0) by
     /// more than \p min_gain in log-cost, otherwise (0, 0).  \p out_gain
     /// receives that predicted gain.
+    ///
+    /// With a range guard (see loadMeta()) the defaults are returned without
+    /// consulting the model when the state is farther from every training
+    /// point than the guard's threshold; \p out_outside is then set to true.
+    /// \p out_guard_distance receives that distance (0 without a guard).
     std::pair<int, int> chooseAmgAnchored(const CprPolicyFeatures& feat, float min_gain,
-                                          float* out_gain = nullptr) const;
+                                          float* out_gain = nullptr,
+                                          bool* out_outside = nullptr,
+                                          double* out_guard_distance = nullptr) const;
+
+    /// True if a range guard was loaded and is enabled.
+    bool hasGuard() const { return guard_enabled_; }
     static constexpr std::array<double, 3> kAmgDamping{1.0, 1.3, 1.6};
     static constexpr std::array<int, 3> kAmgCoarsenTarget{1200, 600, 300};
     /// Reduced input layouts of the AMG model (AMG_LAYOUTS in
@@ -160,6 +170,26 @@ private:
     /// Explicit AMG input layout from OPM_NEURAL_CPR_AMG_FEATURES (comma-separated
     /// indices into toArray()); empty = layout by input count (amgFeatureIndex).
     std::vector<int> amg_features_;
+
+    // From <model>.meta (train_cpr_amg_policy.py), if present:
+    /// Input layout of the model (indices into toArray()); overrides
+    /// amg_features_ and amgFeatureIndex().
+    std::vector<int> layout_;
+    /// Range guard: the slots it measures, their training mean and scale, the
+    /// standardised training points (row-major, guard_slots_.size() per point)
+    /// and the largest accepted distance to the nearest of them.
+    std::vector<int> guard_slots_;
+    std::vector<double> guard_mean_;
+    std::vector<double> guard_scale_;
+    std::vector<float> guard_points_;
+    double guard_threshold_ = 0.0;
+    bool guard_enabled_ = false;
+
+    /// Read <model>.meta.  Invalidates the model if its layout does not fit.
+    void loadMeta(const std::string& meta_path);
+
+    /// Distance from \p arr to the nearest training point of the guard.
+    double guardDistance(const std::array<float, CprPolicyFeatures::kNumFeatures>& arr) const;
 
     /// Read the input feature count from the first Dense layer of a binary model file.
     /// Returns CprPolicyFeatures::kNumFeatures on any parse failure.

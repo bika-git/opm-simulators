@@ -147,6 +147,11 @@ public:
         return istlSolver_->getSolveCount();
     }
 
+    void setNewtonConvergence(double cnv_ratio, double mb_ratio) override
+    {
+        istlSolver_->setNewtonConvergence(cnv_ratio, mb_ratio);
+    }
+
 private:
     std::unique_ptr<AbstractISTLSolver<SparseMatrixAdapter, Vector>> istlSolver_;
 
