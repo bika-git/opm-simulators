@@ -46,6 +46,7 @@
 #include <opm/models/utils/parametersystem.hpp>
 
 #include <opm/simulators/timestepping/EclTimeSteppingParams.hpp>
+#include <opm/simulators/timestepping/NeuralTimeStepPolicy.hpp>
 
 #include <algorithm>
 #include <cassert>
@@ -981,6 +982,68 @@ run()
 
             assert(dt_estimate > 0);
             dt_estimate = maybeRestrictTimeStepGrowth_(dt_taken, dt_estimate, restarts);
+            // Neural time-step policy (OPM_TIMESTEP_MODEL): may shorten the
+            // proposal to the largest size predicted not to be chopped.
+            if (const auto* policy = NeuralTimeStepPolicy::fromEnvironment()) {
+                NeuralTimeStepPolicy::StepInputs inputs;
+                inputs.newton_its = substep_report.total_newton_iterations;
+                inputs.linear_its = substep_report.total_linear_iterations;
+                if (policy->needsConvergence()) {
+                    // Newton convergence of the step just taken: every attempt
+                    // adds a step report, so the last one is this converged
+                    // attempt, with one convergence report per Newton
+                    // iteration (front: iteration 0, back: the converged
+                    // state).  Strict tolerances as in solveJacobianSystem.
+                    const auto& model = solver_().model();
+                    const auto& step_reports = model.stepReports();
+                    if (!step_reports.empty()) {
+                        const auto& prm = model.param();
+                        const auto& names = model.compNames();
+                        NeuralTimeStepPolicy::setConvergence(
+                            inputs, step_reports.back().report,
+                            {static_cast<double>(prm.tolerance_cnv_),
+                             static_cast<double>(prm.tolerance_mb_),
+                             static_cast<double>(prm.tolerance_cnv_energy_),
+                             static_cast<double>(prm.tolerance_energy_balance_)},
+                            [&names](const int comp) { return names.name(comp) == "Energy"; });
+                    }
+                }
+                // Size the substep timer will attempt for a proposed size: the
+                // maximum time step and the report-step remaining-time rules
+                // of AdaptiveSimulatorTimer::provideTimeStepEstimate, applied
+                // to a copy of the timer (setTimeStep_ below applies them to
+                // the timer itself).  The training labels refer to that size.
+                const auto attempt = [this](const double size) {
+                    AdaptiveSimulatorTimer probe(this->substep_timer_);
+                    probe.provideTimeStepEstimate(size);
+                    return probe.currentStepLength();
+                };
+                const double proposal = dt_estimate;
+                const auto decision = policy->decide(dt_taken, proposal, inputs, attempt,
+                                                     this->substep_timer_.done());
+                dt_estimate = decision.chosen;
+                if (timeStepVerbose_() || solverVerbose_()) {
+                    std::string conv;
+                    if (policy->needsConvergence()) {
+                        conv = fmt::format(" [CNV ratio {:.4g} -> {:.4g}, MB ratio {:.4g} -> {:.4g}]",
+                                           inputs.cnv0, inputs.cnv_last, inputs.mb0, inputs.mb_last);
+                    }
+                    const double remaining = this->substep_timer_.totalTime()
+                                           - this->substep_timer_.simulationTimeElapsed();
+                    OpmLog::debug(fmt::format("NeuralTimeStepPolicy: proposal {:.6g} days -> {:.6g} days "
+                                              "(x{:.3g} of the step taken, chop probability {:.3f}) "
+                                              "[attempt {:.9g} -> {:.9g} days, report step remaining "
+                                              "{:.9g} days, slot 0 at the {}{}{}]{}",
+                                              unit::convert::to(proposal, unit::day),
+                                              unit::convert::to(dt_estimate, unit::day),
+                                              dt_estimate / dt_taken, decision.probability,
+                                              unit::convert::to(decision.attempt_proposal, unit::day),
+                                              unit::convert::to(decision.attempt_chosen, unit::day),
+                                              unit::convert::to(remaining, unit::day),
+                                              policy->evalName(), *decision.note ? "; not evaluated: " : "",
+                                              decision.note, conv));
+                }
+            }
             restarts = 0;         // solver converged, reset restarts counter
 
             maybeReportSubStep_(substep_report);
