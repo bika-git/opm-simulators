@@ -191,4 +191,5 @@ see [CONTINUAL_LEARNING_README.md](CONTINUAL_LEARNING_README.md).
 | `OPM_NEURAL_CPR_DISABLE` | unset | `1` to disable CPR variant (abort-only mode) |
 | `OPM_CPR_ABORT_MODEL` | unset | Path to abort policy model |
 | `OPM_CPR_ABORT_THRESHOLD` | `0.95` | Abort: probability threshold to give up |
+| `OPM_CPR_ABORT_AFTER_FAILURE` | unset | `1` = abort policy gives up on no attempt before the run's first linear-solver failure (its own give-ups do not count) |
 | `OPM_CPR_SWEEP_LOG` | unset | Per-Newton CSV written during sweep data collection |

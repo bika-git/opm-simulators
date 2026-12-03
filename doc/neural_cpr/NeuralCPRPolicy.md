@@ -105,6 +105,12 @@ attempt that has not converged yet, predicts the probability that the attempt
 will be chopped. If `prob > OPM_CPR_ABORT_THRESHOLD` (default 0.95), Flow
 gives up on the attempt early.
 
+With `OPM_CPR_ABORT_AFTER_FAILURE=1` the policy gives up on no attempt until
+the run's first linear-solver failure, and decides at every solve from then
+on. Its own give-ups do not count as failures, so a run in which the linear
+solver never fails is identical to a run without the abort model. The switch
+is off by default.
+
 ### Architecture
 
 ```
@@ -170,6 +176,7 @@ the layout from `n_layers` and the per-layer dimension headers.
 | `OPM_NEURAL_CPR_DISABLE` | unset | Set to `1` to disable CPR variant policy (run abort-only) |
 | `OPM_CPR_ABORT_MODEL` | unset | Path to abort policy model file |
 | `OPM_CPR_ABORT_THRESHOLD` | `0.95` | Abort policy: probability threshold to give up on an attempt |
+| `OPM_CPR_ABORT_AFTER_FAILURE` | unset | Abort policy: `1` = give up on no attempt before the run's first linear-solver failure (its own give-ups do not count) |
 | `OPM_CPR_SWEEP_LOG` | unset | Path for per-Newton-step solver CSV written during sweep runs |
 
 ---

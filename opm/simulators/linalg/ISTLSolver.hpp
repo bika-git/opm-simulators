@@ -569,6 +569,8 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
         /// records unperturbed runs.  An optional <model>.meta file selects the
         /// residual inputs (2-norm or Flow's CNV) and the input layout, see
         /// NeuralAbortPolicy; the log line at load time says which are in use.
+        /// OPM_CPR_ABORT_AFTER_FAILURE=1 makes the policy wait for the run's
+        /// first linear-solver failure before it may give up (off by default).
         void initAbortPolicy()
         {
             const char* path = std::getenv("OPM_CPR_ABORT_MODEL");
@@ -602,6 +604,19 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                              + " (abort above probability "
                              + std::to_string(abort_policy_->threshold()) + "); "
                              + abort_policy_->describeInputs());
+
+            // OPM_CPR_ABORT_AFTER_FAILURE=1: no give-up until the run's first
+            // linear-solver failure, then the policy decides at every solve for
+            // the rest of the run.  Its own give-ups do not count as failures.
+            // While it waits, the attempt history is still updated, so its
+            // inputs are complete when it starts.  Off by default.
+            if (const char* e = std::getenv("OPM_CPR_ABORT_AFTER_FAILURE");
+                e && std::string(e) == "1") {
+                abort_after_failure_ = true;
+                if (simulator_.gridView().comm().rank() == 0)
+                    OpmLog::info("NeuralAbortPolicy: no give-up until the first "
+                                 "linear-solver failure");
+            }
         }
 
         /// OPM_CPR_RETRY_MAXITER=N (N > 0) enables the failed-solve retry.  A
@@ -751,8 +766,12 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
             // an unseen deck).  Hence no abort before an attempt's first solve
             // (no evidence from the attempt yet), and none once three attempts
             // in a row have been chopped (flow's own logic takes over).
+            // OPM_CPR_ABORT_AFTER_FAILURE=1 adds: none before the run's first
+            // linear-solver failure.  Rank 0 decides, so its flag is the one used.
+            const bool waiting = abort_after_failure_ && !linear_failure_seen_;
             const bool allowed = simulator_.problem().iterationContext().iteration() > 0
-                                 && abort_state_.streak < 3;
+                                 && abort_state_.streak < 3
+                                 && !waiting;
 
             const bool rank0 = (simulator_.gridView().comm().rank() == 0);
             int abort = 0;
@@ -1428,7 +1447,8 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
 
         /// A linear solve failed (not a give-up of the abort policy, which
         /// throws before the convergence check).  The first one switches on the
-        /// AMG model under OPM_NEURAL_CPR_AMG_AFTER_FAILURE=1.
+        /// AMG model under OPM_NEURAL_CPR_AMG_AFTER_FAILURE=1 and the abort
+        /// policy under OPM_CPR_ABORT_AFTER_FAILURE=1.
         void noteLinearFailure()
         {
             if (linear_failure_seen_)
@@ -1438,6 +1458,10 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                 OpmLog::info("NeuralCprPolicy: first linear-solver failure at day "
                              + std::to_string(simulator_.time() / 86400.0)
                              + "; the AMG model decides from the next setup on");
+            if (abort_after_failure_ && simulator_.gridView().comm().rank() == 0)
+                OpmLog::info("NeuralAbortPolicy: first linear-solver failure at day "
+                             + std::to_string(simulator_.time() / 86400.0)
+                             + "; the abort policy may give up from the next solve on");
         }
 
 
@@ -1760,6 +1784,9 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
 
         // Neural early-abort policy (OPM_CPR_ABORT_MODEL)
         std::unique_ptr<NeuralAbortPolicy> abort_policy_;
+        /// OPM_CPR_ABORT_AFTER_FAILURE: the abort policy waits for the first
+        /// linear-solver failure
+        bool abort_after_failure_ = false;
         bool abort_now_ = false;  ///< prepare() decided to give up on this attempt
         struct AbortState {
             bool   have_prev = false;     ///< an earlier attempt exists
