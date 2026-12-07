@@ -1167,8 +1167,10 @@ list (APPEND PUBLIC_HEADER_FILES
   opm/simulators/linalg/ISTLSolverRuntimeOptionProxy.hpp
   opm/simulators/linalg/CprPolicyAction.hpp
   opm/simulators/linalg/CprPolicyFeatures.hpp
+  opm/simulators/linalg/LinearSolveMonitor.hpp
   opm/simulators/linalg/NeuralAbortPolicy.hpp
   opm/simulators/linalg/NeuralCprPolicy.hpp
+  opm/simulators/linalg/NeuralLinearAbortPolicy.hpp
   opm/simulators/linalg/Preconditioner2InverseOperator.hpp
   opm/simulators/linalg/system/MultiComm.hpp
   opm/simulators/linalg/system/SystemCprwPressureStage.hpp

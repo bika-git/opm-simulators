@@ -58,7 +58,9 @@
 #include <opm/input/eclipse/Schedule/Schedule.hpp>
 #include <opm/input/eclipse/Schedule/Well/Well.hpp>
 #include <opm/simulators/linalg/CprPolicyFeatures.hpp>
+#include <opm/simulators/linalg/LinearSolveMonitor.hpp>
 #include <opm/simulators/linalg/NeuralAbortPolicy.hpp>
+#include <opm/simulators/linalg/NeuralLinearAbortPolicy.hpp>
 #include <opm/simulators/linalg/NeuralCprPolicy.hpp>
 
 #include <fmt/format.h>
@@ -340,6 +342,7 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
             initNeuralPolicy();
             initAbortPolicy();
             initRetryPolicy();
+            initLinearAbortPolicy();
         }
 
         // Drop the cached matrix pointer so initPrepare() sees the next matrix
@@ -636,6 +639,121 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                 OpmLog::info("Linear solver: a failed solve is retried once with a rebuilt "
                              "preconditioner and at most " + std::to_string(retry_maxiter_)
                              + " iterations (OPM_CPR_RETRY_MAXITER)");
+        }
+
+        /// OPM_CPR_LINABORT_MODEL=path enables the neural abort inside the linear
+        /// solve (NeuralLinearAbortPolicy).  After each convergence check of the
+        /// Krylov solver the model estimates, from the residual history of the
+        /// solve so far, the probability that the solve ends as a failure; above
+        /// OPM_CPR_LINABORT_THRESHOLD (default 0.99) the solve is ended and
+        /// reported as the failure it would have been at the iteration cap, so
+        /// Flow cuts the time step as it does today.  OPM_CPR_LINABORT_MIN_CHECK
+        /// (default 2) is the first check at which the model may act (BiCGSTAB
+        /// checks twice per iteration).  OPM_CPR_LINABORT_LOG=path writes the
+        /// residual history of every solve (rank 0), with or without a model.
+        /// Off by default and in sweep mode, which records unperturbed runs.
+        void initLinearAbortPolicy()
+        {
+            const char* path = std::getenv("OPM_CPR_LINABORT_MODEL");
+            const char* log = std::getenv("OPM_CPR_LINABORT_LOG");
+            const bool want_model = path && *path;
+            const bool want_log = log && *log;
+            if (sweep_mode_ || (!want_model && !want_log))
+                return;
+            const auto& comm = simulator_.gridView().comm();
+            if (want_model) {
+                const char* thr = std::getenv("OPM_CPR_LINABORT_THRESHOLD");
+                const char* mc = std::getenv("OPM_CPR_LINABORT_MIN_CHECK");
+                linabort_policy_ = std::make_unique<NeuralLinearAbortPolicy>(
+                    path, (thr && *thr) ? std::stod(thr) : 0.99, (mc && *mc) ? std::atoi(mc) : 2);
+                // stop() runs on every rank on the same (global) residual
+                // norms: the ranks must agree on whether the model is there.
+                int loaded = linabort_policy_->isLoaded() ? 1 : 0;
+                if (isParallel())
+                    loaded = comm.min(loaded);
+                if (!loaded)
+                    linabort_policy_.reset();
+                else if (comm.rank() == 0)
+                    OpmLog::info("NeuralLinearAbortPolicy: loaded model from " + std::string(path)
+                                 + " (a linear solve is ended above failure probability "
+                                 + std::to_string(linabort_policy_->threshold()) + ", from check "
+                                 + std::to_string(linabort_policy_->minCheck()) + "); "
+                                 + linabort_policy_->describeInputs());
+            }
+            if (want_log && comm.rank() == 0) {
+                linabort_log_ = std::make_unique<std::ofstream>(log);
+                *linabort_log_ << "# day dt_days newton_iter iterations converged failed stopped "
+                                  "reduction probability | residual norm at every convergence check\n";
+                linabort_log_->precision(8);
+            }
+            linabort_monitor_ = linabort_policy_ || want_log;
+        }
+
+        /// Start recording the residual norms of the solve that follows, and
+        /// let the policy, if there is one, end it.  \p prob receives the
+        /// failure probability of the policy's last decision.
+        void armLinearSolveMonitor(double& prob)
+        {
+            auto& mon = detail::linearSolveMonitor();
+            mon.norms.clear();
+            mon.stopped = false;
+            mon.stop = nullptr;
+            linabort_stopped_ = false;
+            if (linabort_policy_) {
+                // BiCGSTAB checks the residual after each half iteration.
+                const int max_checks = 2 * prm_[activeSolverNum_].template get<int>("maxiter", 200);
+                const double relaxed = parameters_[activeSolverNum_].relaxed_linear_solver_reduction_;
+                const int newton_iter = simulator_.problem().iterationContext().iteration();
+                mon.stop = [this, max_checks, relaxed, newton_iter, &prob](const std::vector<double>& norms) {
+                    // The start residual of the attempt's first solve: the
+                    // reference for the Newton trend input.
+                    if (norms.size() == 1 && (newton_iter == 0 || !(linabort_attempt_r0_ > 0.0)))
+                        linabort_attempt_r0_ = norms[0];
+                    return linabort_policy_->stop(norms, max_checks, relaxed, newton_iter,
+                                                  linabort_attempt_r0_, prob);
+                };
+            }
+            mon.active = true;
+        }
+
+        /// The solve has returned.  A solve the policy ended comes back as
+        /// converged (the scalar product reported a zero norm to end the Krylov
+        /// iteration): turn it into the failure it was predicted to be, with its
+        /// true reduction, which the policy keeps at or above the relaxed
+        /// tolerance, so that checkConvergence() throws as for a failure at the cap.
+        void finishLinearSolveMonitor(Dune::InverseOperatorResult& result, const double prob)
+        {
+            auto& mon = detail::linearSolveMonitor();
+            mon.active = false;
+            mon.stop = nullptr;
+            const std::size_t n = mon.norms.size();
+            if (mon.stopped && n >= 2 && mon.norms[0] > 0.0) {
+                linabort_stopped_ = true;
+                result.converged = false;
+                result.reduction = mon.norms[n - 1] / mon.norms[0];
+                ++linabort_stops_;
+                if (simulator_.gridView().comm().rank() == 0)
+                    OpmLog::debug(fmt::format("NeuralLinearAbortPolicy: linear solve ended after {:.1f} of {} "
+                                              "iterations (reduction {:.3g}, failure probability {:.4f}); "
+                                              "{} solves ended so far",
+                                              0.5 * (n - 1), prm_[activeSolverNum_].template get<int>("maxiter", 200),
+                                              result.reduction, prob, linabort_stops_));
+            }
+            if (linabort_log_) {
+                const double relaxed = parameters_[activeSolverNum_].relaxed_linear_solver_reduction_;
+                const bool failed = !result.converged && !(result.reduction < relaxed);
+                *linabort_log_ << simulator_.time() / 86400.0 << ' '
+                               << simulator_.timeStepSize() / 86400.0 << ' '
+                               << simulator_.problem().iterationContext().iteration() << ' '
+                               << result.iterations << ' '
+                               << (result.converged ? 1 : 0) << ' '
+                               << (failed ? 1 : 0) << ' '
+                               << (linabort_stopped_ ? 1 : 0) << ' '
+                               << result.reduction << ' ' << prob << " |";
+                for (const double v : mon.norms)
+                    *linabort_log_ << ' ' << v;
+                *linabort_log_ << '\n';
+            }
         }
 
         /// Rebuild the preconditioner on the current matrix and repeat a failed
@@ -1409,7 +1527,22 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                 OPM_TIMEBLOCK(flexibleSolverApply);
                 assert(flexibleSolver_[activeSolverNum_].solver_);
                 auto t0 = std::chrono::steady_clock::now();
-                flexibleSolver_[activeSolverNum_].solver_->apply(x, *rhs_, result);
+                if (linabort_monitor_) {
+                    double linabort_prob = 0.0;
+                    armLinearSolveMonitor(linabort_prob);
+                    try {
+                        flexibleSolver_[activeSolverNum_].solver_->apply(x, *rhs_, result);
+                    }
+                    catch (...) {
+                        detail::linearSolveMonitor().active = false;
+                        detail::linearSolveMonitor().stop = nullptr;
+                        throw;
+                    }
+                    finishLinearSolveMonitor(result, linabort_prob);
+                }
+                else {
+                    flexibleSolver_[activeSolverNum_].solver_->apply(x, *rhs_, result);
+                }
                 if (sweep_log_) {
                     double solve_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -1423,7 +1556,11 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
 
             iterations_              = result.iterations;
             prev2_linsolver_iters_   = cached_linsolver_iters_;  // shift history
-            cached_linsolver_iters_  = result.iterations;
+            // A solve the linear abort policy ended would have run to the cap:
+            // the other policies' inputs see the cap, as without the policy.
+            cached_linsolver_iters_  = linabort_stopped_
+                ? prm_[activeSolverNum_].template get<int>("maxiter", result.iterations)
+                : result.iterations;
 
             // Check convergence, iterations etc.  checkConvergence() throws for
             // a hard failure, so set the flag on that path too; otherwise the
@@ -1526,6 +1663,10 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
                     = this->getWeightsCalculator(prm_[activeSolverNum_], pressureIndex);
                 OPM_TIMEBLOCK(flexibleSolverCreate);
                 last_setup_rebuilt_ = true;
+                // The neural AMG policy replaces the tree at its decisions, so
+                // the key is set at every creation.
+                if (linabort_monitor_)
+                    prm_[activeSolverNum_].put("monitor_norms", true);
                 flexibleSolver_[activeSolverNum_].create(getMatrix(),
                                                          isParallel(),
                                                          prm_[activeSolverNum_],
@@ -1781,6 +1922,14 @@ std::unique_ptr<Matrix> blockJacobiAdjacency(const Grid& grid,
         int retry_maxiter_ = 0;   ///< iteration budget of the retry; 0 = off
         int retry_count_ = 0;     ///< failed solves retried so far
         int retry_success_ = 0;   ///< retries that met the relaxed tolerance
+
+        // Neural abort inside the linear solve (OPM_CPR_LINABORT_MODEL / _LOG)
+        std::unique_ptr<NeuralLinearAbortPolicy> linabort_policy_;
+        std::unique_ptr<std::ofstream> linabort_log_;   ///< rank 0 only
+        bool linabort_monitor_ = false;    ///< the solver's residual norms are recorded
+        bool linabort_stopped_ = false;    ///< the policy ended the last solve
+        long linabort_stops_ = 0;          ///< solves ended by the policy so far
+        double linabort_attempt_r0_ = 0.0; ///< start residual of the attempt's first solve
 
         // Neural early-abort policy (OPM_CPR_ABORT_MODEL)
         std::unique_ptr<NeuralAbortPolicy> abort_policy_;

@@ -26,6 +26,7 @@
 #include <opm/simulators/linalg/matrixblock.hh>
 #include <opm/simulators/linalg/ilufirstelement.hh>
 #include <opm/simulators/linalg/FlexibleSolver.hpp>
+#include <opm/simulators/linalg/LinearSolveMonitor.hpp>
 #include <opm/simulators/linalg/PreconditionerFactory.hpp>
 #include <opm/simulators/linalg/PropertyTree.hpp>
 #include <opm/simulators/linalg/Preconditioner2InverseOperator.hpp>
@@ -164,6 +165,11 @@ namespace Dune
                                                                                  pressureIndex);
         }
         scalarproduct_ = Dune::createScalarProduct<VectorType, Comm>(comm, op.category());
+        // "monitor_norms" (set by ISTLSolver on the solver of the full system
+        // only): the residual norms of a solve go to the LinearSolveMonitor.
+        if (prm.get<bool>("monitor_norms", false)) {
+            scalarproduct_ = std::make_shared<Opm::detail::MonitoredScalarProduct<VectorType>>(scalarproduct_);
+        }
     }
 
     template <class Operator>
@@ -189,6 +195,9 @@ namespace Dune
                                                                                                               pressureIndex);
         }
         scalarproduct_ = std::make_shared<Dune::SeqScalarProduct<VectorType>>();
+        if (prm.get<bool>("monitor_norms", false)) {
+            scalarproduct_ = std::make_shared<Opm::detail::MonitoredScalarProduct<VectorType>>(scalarproduct_);
+        }
     }
 
 
